@@ -9,6 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubevirtv1 "kubevirt.io/api/core/v1"
+	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 
 	types "github.com/dcm-project/environment-agent/api/vm/v1alpha1"
 	"github.com/dcm-project/environment-agent/internal/openshift/kubevirtvm/constants"
@@ -48,6 +49,11 @@ func NewMapper(namespace string) *Mapper {
 
 // VMSpecToVirtualMachine converts a DCM VMSpec to a typed KubeVirt VirtualMachine
 func (m *Mapper) VMSpecToVirtualMachine(vmSpec *types.VMSpec, vmID string) (*kubevirtv1.VirtualMachine, error) {
+	volumes, dataVolumeTemplates, err := m.buildVolumes(vmSpec)
+	if err != nil {
+		return nil, err
+	}
+
 	runStrategy := kubevirtv1.RunStrategyAlways
 	vm := &kubevirtv1.VirtualMachine{
 		TypeMeta: metav1.TypeMeta{
@@ -80,9 +86,10 @@ func (m *Mapper) VMSpecToVirtualMachine(vmSpec *types.VMSpec, vmID string) (*kub
 						},
 					},
 					Networks: m.buildNetworks(),
-					Volumes:  m.buildVolumes(vmSpec),
+					Volumes:  volumes,
 				},
 			},
+			DataVolumeTemplates: dataVolumeTemplates,
 		},
 	}
 
@@ -152,35 +159,40 @@ func (m *Mapper) buildDisks(vmSpec *types.VMSpec) []kubevirtv1.Disk {
 	return disks
 }
 
-// buildVolumes creates the volume specifications
-func (m *Mapper) buildVolumes(vmSpec *types.VMSpec) []kubevirtv1.Volume {
-	var volumes []kubevirtv1.Volume
+// buildVolumes creates volumes and boot DataVolume templates from the VM spec.
+func (m *Mapper) buildVolumes(vmSpec *types.VMSpec) ([]kubevirtv1.Volume, []kubevirtv1.DataVolumeTemplateSpec, error) {
+	var (
+		volumes             []kubevirtv1.Volume
+		dataVolumeTemplates []kubevirtv1.DataVolumeTemplateSpec
+	)
 
 	for i, disk := range vmSpec.Storage.Disks {
-		vol := kubevirtv1.Volume{
-			Name: disk.Name,
+		capacity, err := parseDiskCapacity(disk)
+		if err != nil {
+			return nil, nil, err
 		}
 
-		// For boot disk, use container disk for OS images
 		if i == 0 || disk.Name == "boot" {
-			vol.VolumeSource = kubevirtv1.VolumeSource{
-				ContainerDisk: &kubevirtv1.ContainerDiskSource{
-					Image: m.getContainerDiskImage(vmSpec.GuestOs),
+			image := m.getContainerDiskImage(vmSpec.GuestOs)
+			dataVolumeTemplates = append(dataVolumeTemplates, bootDataVolumeTemplate(disk.Name, image, capacity))
+			volumes = append(volumes, kubevirtv1.Volume{
+				Name: disk.Name,
+				VolumeSource: kubevirtv1.VolumeSource{
+					DataVolume: &kubevirtv1.DataVolumeSource{Name: disk.Name},
 				},
-			}
-		} else {
-			// For data disks, create empty disk with default size
-			vol.VolumeSource = kubevirtv1.VolumeSource{
-				EmptyDisk: &kubevirtv1.EmptyDiskSource{
-					Capacity: resource.MustParse("10Gi"),
-				},
-			}
+			})
+			continue
 		}
 
-		volumes = append(volumes, vol)
+		volumes = append(volumes, kubevirtv1.Volume{
+			Name: disk.Name,
+			VolumeSource: kubevirtv1.VolumeSource{
+				EmptyDisk: &kubevirtv1.EmptyDiskSource{Capacity: capacity},
+			},
+		})
 	}
 
-	// If no volumes defined, create a default boot volume
+	// Keep the no-disk behavior unchanged; this request has no size to honor.
 	if len(volumes) == 0 {
 		volumes = append(volumes, kubevirtv1.Volume{
 			Name: "boot",
@@ -192,7 +204,45 @@ func (m *Mapper) buildVolumes(vmSpec *types.VMSpec) []kubevirtv1.Volume {
 		})
 	}
 
-	return volumes
+	return volumes, dataVolumeTemplates, nil
+}
+
+func bootDataVolumeTemplate(name, image string, capacity resource.Quantity) kubevirtv1.DataVolumeTemplateSpec {
+	registryURL := "docker://" + image
+	return kubevirtv1.DataVolumeTemplateSpec{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: cdiv1.DataVolumeSpec{
+			Source: &cdiv1.DataVolumeSource{
+				Registry: &cdiv1.DataVolumeSourceRegistry{URL: &registryURL},
+			},
+			Storage: &cdiv1.StorageSpec{
+				Resources: k8sv1.VolumeResourceRequirements{
+					Requests: k8sv1.ResourceList{k8sv1.ResourceStorage: capacity},
+				},
+			},
+		},
+	}
+}
+
+func parseDiskCapacity(disk types.Disk) (resource.Quantity, error) {
+	value := disk.Capacity
+	// The legacy VM API uses MB/GB/TB, while Kubernetes quantities use M/G/T.
+	switch {
+	case strings.HasSuffix(value, "MB"):
+		value = strings.TrimSuffix(value, "MB") + "M"
+	case strings.HasSuffix(value, "GB"):
+		value = strings.TrimSuffix(value, "GB") + "G"
+	case strings.HasSuffix(value, "TB"):
+		value = strings.TrimSuffix(value, "TB") + "T"
+	}
+	capacity, err := resource.ParseQuantity(value)
+	if err != nil {
+		return resource.Quantity{}, fmt.Errorf("invalid capacity for disk %q: %w", disk.Name, err)
+	}
+	if capacity.Sign() <= 0 {
+		return resource.Quantity{}, fmt.Errorf("invalid capacity for disk %q: capacity must be positive", disk.Name)
+	}
+	return capacity, nil
 }
 
 // buildNetworks creates the network specifications. Must include a network
@@ -296,14 +346,7 @@ func (m *Mapper) VirtualMachineToVMSpec(vm *kubevirtv1.VirtualMachine) (*types.V
 		vmSpec.Memory = types.Memory{Size: memQty.String()}
 	}
 
-	// Extract guest OS from container disk image (best effort)
-	guestOS := "cirros"
-	if vols := vm.Spec.Template.Spec.Volumes; len(vols) > 0 {
-		if cd := vols[0].ContainerDisk; cd != nil {
-			guestOS = m.inferGuestOSFromImage(cd.Image)
-		}
-	}
-	vmSpec.GuestOs = types.GuestOS{Type: guestOS}
+	vmSpec.GuestOs = types.GuestOS{Type: m.inferGuestOS(vm)}
 
 	// Extract disk information
 	var disks []types.Disk
@@ -316,6 +359,22 @@ func (m *Mapper) VirtualMachineToVMSpec(vm *kubevirtv1.VirtualMachine) (*types.V
 	vmSpec.Storage = types.Storage{Disks: disks}
 
 	return vmSpec, nil
+}
+
+func (m *Mapper) inferGuestOS(vm *kubevirtv1.VirtualMachine) string {
+	for _, template := range vm.Spec.DataVolumeTemplates {
+		registry := template.Spec.Source.Registry
+		if registry != nil && registry.URL != nil {
+			return m.inferGuestOSFromImage(strings.TrimPrefix(*registry.URL, "docker://"))
+		}
+	}
+	if len(vm.Spec.Template.Spec.Volumes) == 0 {
+		return "cirros"
+	}
+	if cd := vm.Spec.Template.Spec.Volumes[0].ContainerDisk; cd != nil {
+		return m.inferGuestOSFromImage(cd.Image)
+	}
+	return "cirros"
 }
 
 // inferGuestOSFromImage tries to determine guest OS from container disk image
