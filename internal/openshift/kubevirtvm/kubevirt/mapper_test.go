@@ -47,7 +47,7 @@ var _ = Describe("Mapper", func() {
 					Disks: []v1alpha1.Disk{
 						{
 							Name:     "boot",
-							Capacity: "10Gi",
+							Capacity: "10GB",
 						},
 					},
 				},
@@ -65,7 +65,7 @@ var _ = Describe("Mapper", func() {
 			Expect(vm.TypeMeta.Kind).To(Equal("VirtualMachine"))
 		})
 
-		It("should handle empty storage with default boot disk", func() {
+		It("should handle empty storage with a default boot container disk", func() {
 			vmSpec := &v1alpha1.VMSpec{
 				ServiceType: v1alpha1.Vm,
 				Metadata: v1alpha1.ServiceMetadata{
@@ -89,8 +89,130 @@ var _ = Describe("Mapper", func() {
 
 			Expect(err).NotTo(HaveOccurred())
 			Expect(vm).NotTo(BeNil())
-			Expect(vm.Spec.Template.Spec.Domain.Devices.Disks).To(HaveLen(1))
-			Expect(vm.Spec.Template.Spec.Domain.Devices.Disks[0].Name).To(Equal("boot"))
+			Expect(vm.Spec.DataVolumeTemplates).To(BeEmpty())
+			Expect(vm.Spec.Template.Spec.Volumes).To(HaveLen(1))
+			Expect(vm.Spec.Template.Spec.Volumes[0].Name).To(Equal("boot"))
+			Expect(vm.Spec.Template.Spec.Volumes[0].ContainerDisk).NotTo(BeNil())
+			Expect(vm.Spec.Template.Spec.Volumes[0].ContainerDisk.Image).To(Equal("quay.io/kubevirt/cirros-container-disk-demo:latest"))
+		})
+
+		It("should create a registry-backed DataVolume with the exact explicit boot disk capacity", func() {
+			vmSpec := &v1alpha1.VMSpec{
+				ServiceType: v1alpha1.Vm,
+				Metadata: v1alpha1.ServiceMetadata{
+					Name: "boot-sized-vm",
+				},
+				GuestOs: v1alpha1.GuestOS{
+					Type: "ubuntu",
+				},
+				Vcpu: v1alpha1.Vcpu{
+					Count: 2,
+				},
+				Memory: v1alpha1.Memory{
+					Size: "2Gi",
+				},
+				Storage: v1alpha1.Storage{
+					Disks: []v1alpha1.Disk{
+						{
+							Name:     "boot",
+							Capacity: "50GB",
+						},
+					},
+				},
+			}
+
+			vm, err := mapper.VMSpecToVirtualMachine(vmSpec, "00000000-0000-0000-0000-000000000004")
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(vm).NotTo(BeNil())
+			Expect(vm.Spec.DataVolumeTemplates).To(HaveLen(1))
+
+			template := vm.Spec.DataVolumeTemplates[0]
+			Expect(template.Name).To(Equal("boot"))
+			Expect(template.Spec.Source).NotTo(BeNil())
+			Expect(template.Spec.Source.Registry).NotTo(BeNil())
+			Expect(*template.Spec.Source.Registry.URL).To(Equal("docker://quay.io/containerdisks/ubuntu:latest"))
+			Expect(template.Spec.Storage).NotTo(BeNil())
+			Expect(template.Spec.Storage.Resources.Requests).To(HaveKey(k8sv1.ResourceStorage))
+			Expect(*template.Spec.Storage.Resources.Requests.Storage()).To(Equal(resource.MustParse("50G")))
+
+			Expect(vm.Spec.Template.Spec.Volumes).To(HaveLen(1))
+			Expect(vm.Spec.Template.Spec.Volumes[0].Name).To(Equal("boot"))
+			Expect(vm.Spec.Template.Spec.Volumes[0].DataVolume).NotTo(BeNil())
+			Expect(vm.Spec.Template.Spec.Volumes[0].DataVolume.Name).To(Equal("boot"))
+			Expect(vm.Spec.Template.Spec.Volumes[0].ContainerDisk).To(BeNil())
+			Expect(vm.Spec.Template.Spec.Volumes[0].EmptyDisk).To(BeNil())
+		})
+
+		It("should create an EmptyDisk with the exact explicit non-boot disk capacity", func() {
+			vmSpec := &v1alpha1.VMSpec{
+				ServiceType: v1alpha1.Vm,
+				Metadata: v1alpha1.ServiceMetadata{
+					Name: "data-sized-vm",
+				},
+				GuestOs: v1alpha1.GuestOS{
+					Type: "ubuntu",
+				},
+				Vcpu: v1alpha1.Vcpu{
+					Count: 2,
+				},
+				Memory: v1alpha1.Memory{
+					Size: "2Gi",
+				},
+				Storage: v1alpha1.Storage{
+					Disks: []v1alpha1.Disk{
+						{
+							Name:     "boot",
+							Capacity: "10GB",
+						},
+						{
+							Name:     "data",
+							Capacity: "25GB",
+						},
+					},
+				},
+			}
+
+			vm, err := mapper.VMSpecToVirtualMachine(vmSpec, "00000000-0000-0000-0000-000000000005")
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(vm).NotTo(BeNil())
+			Expect(vm.Spec.Template.Spec.Volumes).To(HaveLen(2))
+			Expect(vm.Spec.Template.Spec.Volumes[1].Name).To(Equal("data"))
+			Expect(vm.Spec.Template.Spec.Volumes[1].EmptyDisk).NotTo(BeNil())
+			Expect(vm.Spec.Template.Spec.Volumes[1].EmptyDisk.Capacity).To(Equal(resource.MustParse("25G")))
+		})
+
+		It("should reject an invalid explicit disk capacity with a clear error", func() {
+			vmSpec := &v1alpha1.VMSpec{
+				ServiceType: v1alpha1.Vm,
+				Metadata: v1alpha1.ServiceMetadata{
+					Name: "invalid-disk-size-vm",
+				},
+				GuestOs: v1alpha1.GuestOS{
+					Type: "ubuntu",
+				},
+				Vcpu: v1alpha1.Vcpu{
+					Count: 2,
+				},
+				Memory: v1alpha1.Memory{
+					Size: "2Gi",
+				},
+				Storage: v1alpha1.Storage{
+					Disks: []v1alpha1.Disk{
+						{
+							Name:     "boot",
+							Capacity: "not-a-size",
+						},
+					},
+				},
+			}
+
+			vm, err := mapper.VMSpecToVirtualMachine(vmSpec, "00000000-0000-0000-0000-000000000006")
+
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(`invalid capacity for disk "boot"`))
+			Expect(vm).To(BeNil())
 		})
 	})
 
